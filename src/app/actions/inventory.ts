@@ -194,11 +194,16 @@ export async function updateMaterialAction(materialId: string, payload: any) {
   return { success: true, updatedAt: nowIso }
 }
 
-export async function addStockAction(materialId: string, qtyToAdd: number, costPerRoll: number, notes?: string) {
+export async function addStockAction(
+  materialId: string,
+  qtyToAdd: number,
+  costPerRoll: number,
+  notes?: string,
+  dimensions?: { width: number; height: number; unit?: 'm' | 'ft'; count?: number }
+) {
   const { error: permError, profile } = await checkInventoryPermission()
   if (permError || !profile) return { error: permError }
 
-  if (isNaN(qtyToAdd) || qtyToAdd <= 0) return { error: 'Quantity must be greater than 0' }
   if (isNaN(costPerRoll) || costPerRoll < 0) return { error: 'Unit cost must be 0 or positive' }
 
   const serviceSupabase = createServiceClient()
@@ -209,22 +214,41 @@ export async function addStockAction(materialId: string, qtyToAdd: number, costP
     .select('qty_rolls, unit_cost, roll_width, roll_length, roll_height, unit, name')
     .eq('id', materialId)
     .single()
-  
+
   const material = materialData as any
   if (fetchErr || !material) return { error: 'Material not found' }
 
   const unitLabel = material.unit === 'sheet' ? 'sheets' : material.unit === 'piece' ? 'pieces' : 'rolls'
   const unitSingular = material.unit === 'sheet' ? 'sheet' : material.unit === 'piece' ? 'piece' : 'roll'
+  const unitArea =
+    (parseFloat(material.roll_width) || 0) * (parseFloat(material.roll_height || material.roll_length) || 0)
+
+  let effectiveQty = qtyToAdd
+  let addedArea = unitArea * qtyToAdd
+  let dimNote = ''
+
+  if (dimensions && dimensions.width > 0 && dimensions.height > 0) {
+    const factor = dimensions.unit === 'ft' ? 0.3048 : 1
+    const unitTag = dimensions.unit === 'ft' ? 'ft' : 'm'
+    const pieceCount = dimensions.count && dimensions.count > 0 ? dimensions.count : 1
+    const widthM = dimensions.width * factor
+    const heightM = dimensions.height * factor
+    addedArea = widthM * heightM * pieceCount
+    effectiveQty = unitArea > 0 ? addedArea / unitArea : pieceCount
+    dimNote = ` [${dimensions.width}${unitTag} × ${dimensions.height}${unitTag}${pieceCount > 1 ? ` × ${pieceCount}` : ''} = ${addedArea.toFixed(2)} m²]`
+  }
+
+  if (isNaN(effectiveQty) || effectiveQty <= 0) return { error: 'Quantity or dimensions must be greater than 0' }
 
   const currentQty = parseFloat(material.qty_rolls || 0)
   const currentCost = parseFloat(material.unit_cost || 0)
-  const newQty = currentQty + qtyToAdd
-  
+  const newQty = currentQty + effectiveQty
+
   // Weighted-average cost calculation
   let newUnitCost = currentCost
   if (newQty > 0) {
     const totalCurrentValue = currentQty * currentCost
-    const addedValue = qtyToAdd * costPerRoll
+    const addedValue = effectiveQty * costPerRoll
     newUnitCost = (totalCurrentValue + addedValue) / newQty
   }
 
@@ -237,33 +261,36 @@ export async function addStockAction(materialId: string, qtyToAdd: number, costP
 
   if (updateErr) return { error: updateErr.message }
 
-  const addedArea = (parseFloat(material.roll_width) || 0) * (parseFloat(material.roll_height || material.roll_length) || 0) * qtyToAdd
-  const noteText = notes?.trim() 
-    ? `Added ${qtyToAdd} ${unitLabel} @ ${costPerRoll.toFixed(2)} GHS/${unitSingular} - ${notes.trim()}`
-    : `Restocked: +${qtyToAdd} ${unitLabel} @ ${costPerRoll.toFixed(2)} GHS/${unitSingular}`
+  const qtyFormatted = Number.isInteger(effectiveQty) ? String(effectiveQty) : effectiveQty.toFixed(3)
+  const noteText = notes?.trim()
+    ? `Added ${qtyFormatted} ${unitLabel}${dimNote} @ ${costPerRoll.toFixed(2)} GHS/${unitSingular} - ${notes.trim()}`
+    : `Restocked: +${qtyFormatted} ${unitLabel}${dimNote} @ ${costPerRoll.toFixed(2)} GHS/${unitSingular}`
 
   // Log transaction
   const { data: logRow } = await (serviceSupabase as any).from('inventory_logs').insert({
     tenant_id: profile.tenant_id,
     material_id: materialId,
     action: 'add_stock',
-    qty_change_rolls: qtyToAdd,
+    qty_change_rolls: effectiveQty,
     qty_change_area: addedArea,
     created_at: nowIso,
     notes: noteText
   }).select('*, materials(name, roll_width, roll_length)').single()
 
   revalidatePath('/dashboard/admin/inventory')
+  revalidatePath('/dashboard/queue')
   return {
     success: true,
     updatedAt: nowIso,
+    addedQty: effectiveQty,
+    addedArea,
     log: logRow || {
       id: `log-${Date.now()}`,
       tenant_id: profile.tenant_id,
       material_id: materialId,
       action: 'add_stock',
       job_id: null,
-      qty_change_rolls: qtyToAdd,
+      qty_change_rolls: effectiveQty,
       qty_change_area: addedArea,
       created_at: nowIso,
       notes: noteText,
@@ -507,15 +534,24 @@ export async function prepareInventoryForRestockAction(notes?: string) {
  * Batch restocks multiple materials from a shipment delivery in a single operation.
  */
 export async function batchRestockAction(
-  shipments: Array<{ materialId: string; rollsToAdd: number; costPerRoll?: number }>,
+  shipments: Array<{
+    materialId: string
+    rollsToAdd: number
+    costPerRoll?: number
+    dimensions?: { width: number; height: number; unit?: 'm' | 'ft' }
+  }>,
   deliveryRef?: string
 ) {
   const { error: permError, profile } = await checkInventoryPermission()
   if (permError || !profile) return { error: permError || 'Unauthorized' }
 
-  const validItems = shipments.filter(s => s.rollsToAdd > 0)
+  const validItems = shipments.filter(
+    s =>
+      s.rollsToAdd > 0 ||
+      Boolean(s.dimensions && s.dimensions.width > 0 && s.dimensions.height > 0)
+  )
   if (validItems.length === 0) {
-    return { error: 'Please enter a positive roll count for at least one material.' }
+    return { error: 'Please enter a positive quantity or dimensions for at least one material.' }
   }
 
   const serviceSupabase = createServiceClient()
@@ -531,8 +567,27 @@ export async function batchRestockAction(
 
     if (!mat) continue
 
+    const unitArea =
+      (parseFloat(mat.roll_width) || 0) * (parseFloat(mat.roll_height || mat.roll_length) || 0)
+
+    let effectiveRolls = item.rollsToAdd
+    let addedArea = unitArea * item.rollsToAdd
+    let dimNote = ''
+
+    if (item.dimensions && item.dimensions.width > 0 && item.dimensions.height > 0) {
+      const factor = item.dimensions.unit === 'ft' ? 0.3048 : 1
+      const unitTag = item.dimensions.unit === 'ft' ? 'ft' : 'm'
+      const widthM = item.dimensions.width * factor
+      const heightM = item.dimensions.height * factor
+      addedArea = widthM * heightM
+      effectiveRolls = unitArea > 0 ? addedArea / unitArea : 1
+      dimNote = ` [${item.dimensions.width}${unitTag} × ${item.dimensions.height}${unitTag} = ${addedArea.toFixed(2)} m²]`
+    }
+
+    if (isNaN(effectiveRolls) || effectiveRolls <= 0) continue
+
     const currentQty = parseFloat(mat.qty_rolls || 0)
-    const newQty = currentQty + item.rollsToAdd
+    const newQty = currentQty + effectiveRolls
     const cost = item.costPerRoll !== undefined && item.costPerRoll > 0 ? item.costPerRoll : parseFloat(mat.unit_cost || 0)
 
     const updatePayload: any = {
@@ -550,17 +605,17 @@ export async function batchRestockAction(
 
     if (!upErr) {
       updatedCount++
-      const addedArea = (parseFloat(mat.roll_width) || 0) * (parseFloat(mat.roll_height || mat.roll_length) || 0) * item.rollsToAdd
       const unitLabel = mat.unit === 'sheet' ? 'sheets' : mat.unit === 'piece' ? 'pieces' : 'rolls'
+      const qtyFormatted = Number.isInteger(effectiveRolls) ? String(effectiveRolls) : effectiveRolls.toFixed(3)
       const refNote = deliveryRef?.trim() ? ` [Ref: ${deliveryRef.trim()}]` : ''
       await (serviceSupabase as any).from('inventory_logs').insert({
         tenant_id: profile.tenant_id,
         material_id: item.materialId,
         action: 'add_stock',
-        qty_change_rolls: item.rollsToAdd,
+        qty_change_rolls: effectiveRolls,
         qty_change_area: addedArea,
         created_at: nowIso,
-        notes: `Shipment Restock: +${item.rollsToAdd} ${unitLabel} @ ${cost.toFixed(2)} GHS${refNote}`,
+        notes: `Shipment Restock: +${qtyFormatted} ${unitLabel}${dimNote} @ ${cost.toFixed(2)} GHS${refNote}`,
       })
     }
   }

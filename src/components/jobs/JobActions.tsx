@@ -2,7 +2,11 @@
 
 import { useState, useTransition } from 'react'
 import { Button } from '@/components/ui/Button'
-import { transitionJobStatusAction, startJobsWithMaterialAction } from '@/app/actions/jobs'
+import {
+  transitionJobStatusAction,
+  startJobsWithMaterialAction,
+  type JobMaterialAllocation,
+} from '@/app/actions/jobs'
 import { getAllowedTransitions, JOB_STATUS_LABELS, isPocketOrFinishingProduct } from '@/lib/utils'
 import type { Job, JobStatus, Role } from '@/types/database'
 import type { MaterialLike } from '@/lib/material-matching'
@@ -65,7 +69,10 @@ export function JobActions({
 
   if (allowedTransitions.length === 0) return null
 
-  const handleTransition = (toStatus: JobStatus, materialIdOverride?: string | null) => {
+  const handleTransition = (
+    toStatus: JobStatus,
+    materialIdOverride?: string | JobMaterialAllocation[] | null
+  ) => {
     // Prevent double-clicking
     if (isPending) {
       toast.info('Please wait, the previous action is still in progress.')
@@ -122,7 +129,7 @@ export function JobActions({
       startTransition(async () => {
         setOptimisticStatus('in_production')
         const { results } = await startJobsWithMaterialAction([
-          { jobId: job.id, materialId: sel.materialId },
+          { jobId: job.id, materialId: sel.materialId, materials: sel.materials },
         ])
         const r = results[0]
         if (r?.error) {
@@ -130,16 +137,22 @@ export function JobActions({
           toast.error(`Could not start job: ${r.error}`)
           return
         }
-        if (sel.materialId !== 'none') setDeducted(true)
+        if (sel.materialId !== 'none' || (sel.materials && sel.materials.length > 0)) {
+          setDeducted(true)
+        }
         setMaterialModalMode(null)
         if (r?.warning) toast.warning(r.warning)
-        toast.success('Job started & material deducted from inventory!')
+        toast.success(
+          sel.materials && sel.materials.length > 1
+            ? `Job started & ${sel.materials.length} materials deducted from inventory!`
+            : 'Job started & material deducted from inventory!'
+        )
       })
       return
     }
 
     // Fallback for jobs started before material selection existed
-    handleTransition('completed', sel.materialId)
+    handleTransition('completed', sel.materialId === 'none' ? 'none' : sel.materials)
   }
 
   return (

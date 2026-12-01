@@ -792,6 +792,12 @@ export async function releaseJobGroupAction(groupId: string, notes?: string): Pr
   return { success: true }
 }
 
+export interface JobMaterialAllocation {
+  materialId: string
+  /** Optional custom area in m² to deduct from this material; defaults to full job area */
+  areaM2?: number
+}
+
 interface MaterialDeductionResult {
   success?: boolean
   skipped?: boolean
@@ -800,12 +806,20 @@ interface MaterialDeductionResult {
 }
 
 /**
- * Deducts the area a job consumes from the material the print room explicitly selected.
+ * Deducts the area a job consumes from one or more materials the print room explicitly selected.
  * - Idempotent: a job is only ever deducted once (checked via inventory_logs).
  * - Uses the service client so printer accounts are never blocked by RLS.
  */
-async function deductMaterialForJob(jobId: string, materialId: string): Promise<MaterialDeductionResult> {
+async function deductMaterialsForJob(
+  jobId: string,
+  allocations: JobMaterialAllocation[]
+): Promise<MaterialDeductionResult> {
   try {
+    const cleanAllocations = allocations.filter(
+      (a) => a && a.materialId && a.materialId !== 'none'
+    )
+    if (cleanAllocations.length === 0) return { skipped: true }
+
     const serviceSupabase = createServiceClient() as any
 
     const { data: job } = await serviceSupabase
@@ -814,13 +828,6 @@ async function deductMaterialForJob(jobId: string, materialId: string): Promise<
       .eq('id', jobId)
       .single()
     if (!job) return { error: 'Job not found' }
-
-    const { data: material } = await serviceSupabase
-      .from('materials')
-      .select('id, tenant_id, name, unit, roll_width, roll_length, qty_rolls')
-      .eq('id', materialId)
-      .single()
-    if (!material || material.tenant_id !== job.tenant_id) return { error: 'Selected material not found' }
 
     // Never deduct twice for the same job
     const { data: existing } = await serviceSupabase
@@ -838,42 +845,80 @@ async function deductMaterialForJob(jobId: string, materialId: string): Promise<
       job.dimension_unit,
       job.product_types?.name
     )
-    const rollArea = parseRollDimensions(material).effectiveAreaPerRollM2
-    const areaM2 = consumption.totalAreaM2
-    const rollsNeeded = rollArea > 0 ? areaM2 / rollArea : 0
-    if (rollsNeeded <= 0) return { error: 'Could not work out the material quantity for this job' }
 
-    const available = Number(material.qty_rolls || 0)
-    const rollsApplied = Math.min(rollsNeeded, available)
-    const areaApplied = rollsNeeded > 0 ? areaM2 * (rollsApplied / rollsNeeded) : 0
-    const shortfallM2 = Math.max(0, areaM2 - areaApplied)
+    // Merge duplicate material IDs if passed more than once
+    const mergedMap = new Map<string, number>()
+    for (const alloc of cleanAllocations) {
+      const targetArea =
+        typeof alloc.areaM2 === 'number' && !isNaN(alloc.areaM2) && alloc.areaM2 > 0
+          ? alloc.areaM2
+          : consumption.totalAreaM2
+      mergedMap.set(alloc.materialId, (mergedMap.get(alloc.materialId) || 0) + targetArea)
+    }
 
+    const entries = Array.from(mergedMap.entries())
+    const totalCount = entries.length
+    const warnings: string[] = []
     const nowIso = new Date().toISOString()
-    const baseNote = `Print Room used ${material.name} for ${job.job_number || 'job'} (${consumption.widthFt}ft × ${consumption.heightFt}ft × ${consumption.quantity} = ${areaM2.toFixed(2)} m²)`
-    const shortfallNote = shortfallM2 > 0.001
-      ? ` - STOCK SHORTFALL: system only had ${available.toFixed(3)} rolls, ${shortfallM2.toFixed(2)} m² could not be deducted. Recount this material.`
-      : ''
 
-    const { error: logErr } = await serviceSupabase.from('inventory_logs').insert({
-      tenant_id: job.tenant_id,
-      material_id: materialId,
-      action: 'job_deduction',
-      job_id: jobId,
-      qty_change_rolls: -rollsApplied,
-      qty_change_area: -areaApplied,
-      created_at: nowIso,
-      notes: baseNote + shortfallNote
-    })
-    if (logErr) return { error: logErr.message }
+    for (let i = 0; i < entries.length; i++) {
+      const [materialId, areaM2] = entries[i]
 
-    await serviceSupabase.from('materials').update({
-      qty_rolls: Math.max(0, available - rollsApplied),
-      updated_at: nowIso
-    }).eq('id', materialId)
+      const { data: material } = await serviceSupabase
+        .from('materials')
+        .select('id, tenant_id, name, unit, roll_width, roll_length, roll_height, qty_rolls')
+        .eq('id', materialId)
+        .single()
+      if (!material || material.tenant_id !== job.tenant_id) {
+        return { error: 'Selected material not found' }
+      }
+
+      const rollArea = parseRollDimensions(material).effectiveAreaPerRollM2
+      const rollsNeeded = rollArea > 0 ? areaM2 / rollArea : 0
+      if (rollsNeeded <= 0) {
+        return { error: `Could not work out the material quantity for ${material.name}` }
+      }
+
+      const available = Number(material.qty_rolls || 0)
+      const rollsApplied = Math.min(rollsNeeded, available)
+      const areaApplied = rollsNeeded > 0 ? areaM2 * (rollsApplied / rollsNeeded) : 0
+      const shortfallM2 = Math.max(0, areaM2 - areaApplied)
+
+      const multiTag = totalCount > 1 ? ` [Material ${i + 1}/${totalCount}]` : ''
+      const baseNote = `Print Room used ${material.name}${multiTag} for ${job.job_number || 'job'} (${consumption.widthFt}ft × ${consumption.heightFt}ft × ${consumption.quantity} -> ${areaM2.toFixed(2)} m²)`
+      const shortfallNote =
+        shortfallM2 > 0.001
+          ? ` - STOCK SHORTFALL: system only had ${available.toFixed(3)} rolls, ${shortfallM2.toFixed(2)} m² could not be deducted. Recount this material.`
+          : ''
+
+      const { error: logErr } = await serviceSupabase.from('inventory_logs').insert({
+        tenant_id: job.tenant_id,
+        material_id: materialId,
+        action: 'job_deduction',
+        job_id: jobId,
+        qty_change_rolls: -rollsApplied,
+        qty_change_area: -areaApplied,
+        created_at: nowIso,
+        notes: baseNote + shortfallNote,
+      })
+      if (logErr) return { error: logErr.message }
+
+      await serviceSupabase
+        .from('materials')
+        .update({
+          qty_rolls: Math.max(0, available - rollsApplied),
+          updated_at: nowIso,
+        })
+        .eq('id', materialId)
+
+      if (shortfallNote) {
+        warnings.push(`${material.name} had less stock than this job needs.`)
+      }
+    }
 
     revalidatePath('/dashboard/admin/inventory')
-    return shortfallNote
-      ? { success: true, warning: `${material.name} had less stock than this job needs. Please recount it.` }
+    return warnings.length > 0
+      ? { success: true, warning: `${warnings.join(' ')} Please recount.` }
       : { success: true }
   } catch (err: any) {
     return { error: err?.message || 'Unexpected error deducting material' }
@@ -882,19 +927,29 @@ async function deductMaterialForJob(jobId: string, materialId: string): Promise<
 
 export interface StartJobMaterialSelection {
   jobId: string
-  /** Material the print room will print on, or 'none' for jobs that use no stocked material */
-  materialId: string | 'none'
+  /** Backwards-compatible single material ID, or 'none' for jobs that use no stocked material */
+  materialId?: string | 'none'
+  /** Multiple materials selected for this job (each with optional split areaM2) */
+  materials?: JobMaterialAllocation[]
 }
 
 /**
- * Starts jobs in the print room AND deducts the material the operator selected, in one step.
+ * Starts jobs in the print room AND deducts one or more materials the operator selected, in one step.
  */
 export async function startJobsWithMaterialAction(selections: StartJobMaterialSelection[]) {
   const results: Array<{ jobId: string; error?: string; warning?: string }> = []
 
   // Sequential on purpose: companion pocket/finishing jobs sync off sibling status
   for (const sel of selections) {
-    if (!sel.materialId) {
+    const isExplicitNone = sel.materialId === 'none'
+    const allocations: JobMaterialAllocation[] =
+      sel.materials && sel.materials.length > 0
+        ? sel.materials
+        : sel.materialId && sel.materialId !== 'none'
+        ? [{ materialId: sel.materialId }]
+        : []
+
+    if (!isExplicitNone && allocations.length === 0) {
       results.push({ jobId: sel.jobId, error: 'No material selected' })
       continue
     }
@@ -906,12 +961,12 @@ export async function startJobsWithMaterialAction(selections: StartJobMaterialSe
       continue
     }
 
-    if (sel.materialId === 'none') {
+    if (isExplicitNone) {
       results.push({ jobId: sel.jobId })
       continue
     }
 
-    const deduction = await deductMaterialForJob(sel.jobId, sel.materialId)
+    const deduction = await deductMaterialsForJob(sel.jobId, allocations)
     results.push({ jobId: sel.jobId, error: deduction.error, warning: deduction.warning })
   }
 
@@ -926,7 +981,7 @@ export async function transitionJobStatusAction(
   notes?: string,
   pickupName?: string,
   pickupPhone?: string,
-  materialIdOverride?: string | null
+  materialIdOverride?: string | JobMaterialAllocation[] | null
 ) {
   const supabase = await createClient()
   
@@ -998,8 +1053,13 @@ export async function transitionJobStatusAction(
   // This path is the fallback for jobs that were already in production before the
   // "select material on Start" workflow, and have no deduction recorded yet.
   if (toStatus === 'completed' && materialIdOverride && materialIdOverride !== 'none') {
-    const deduction = await deductMaterialForJob(jobId, materialIdOverride)
-    if (deduction.error) console.error('Failed to deduct inventory:', deduction.error)
+    const allocations: JobMaterialAllocation[] = Array.isArray(materialIdOverride)
+      ? materialIdOverride
+      : [{ materialId: materialIdOverride }]
+    if (allocations.length > 0) {
+      const deduction = await deductMaterialsForJob(jobId, allocations)
+      if (deduction.error) console.error('Failed to deduct inventory:', deduction.error)
+    }
   }
 
   // If status is picked_up and we have pickup details, update the job record

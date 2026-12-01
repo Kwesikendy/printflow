@@ -185,15 +185,14 @@ export function PrintQueueList({
     }
   }
 
-  // Reflect the deduction locally so the next selection shows the new stock balance
+  // Reflect all material deductions locally so the next selection shows the new stock balance
   const applyLocalDeductions = (selections: JobMaterialSelection[]) => {
     setMaterials(prevMats => {
       const next = [...prevMats]
       for (const sel of selections) {
         if (sel.materialId === 'none') continue
         const job = jobs.find(j => j.id === sel.jobId)
-        const idx = next.findIndex(m => m.id === sel.materialId)
-        if (!job || idx === -1) continue
+        if (!job) continue
         const consumption = calculateJobConsumption(
           job.width,
           job.height,
@@ -201,15 +200,29 @@ export function PrintQueueList({
           job.dimension_unit,
           job.product_types?.name
         )
-        const rollArea = parseRollDimensions(next[idx]).effectiveAreaPerRollM2
-        const rolls = rollArea > 0 ? consumption.totalAreaM2 / rollArea : 0
-        next[idx] = { ...next[idx], qty_rolls: Math.max(0, Number(next[idx].qty_rolls || 0) - rolls) }
+        const allocs =
+          sel.materials && sel.materials.length > 0
+            ? sel.materials
+            : [{ materialId: sel.materialId, areaM2: consumption.totalAreaM2 }]
+
+        for (const alloc of allocs) {
+          const idx = next.findIndex(m => m.id === alloc.materialId)
+          if (idx === -1) continue
+          const rollArea = parseRollDimensions(next[idx]).effectiveAreaPerRollM2
+          const areaM2 = alloc.areaM2 > 0 ? alloc.areaM2 : consumption.totalAreaM2
+          const rolls = rollArea > 0 ? areaM2 / rollArea : 0
+          next[idx] = { ...next[idx], qty_rolls: Math.max(0, Number(next[idx].qty_rolls || 0) - rolls) }
+        }
       }
       return next
     })
     setDeductedJobIds(prev => {
       const next = new Set(prev)
-      selections.forEach(s => s.materialId !== 'none' && next.add(s.jobId))
+      selections.forEach(s => {
+        if (s.materialId !== 'none' || (s.materials && s.materials.length > 0)) {
+          next.add(s.jobId)
+        }
+      })
       return next
     })
   }
@@ -220,7 +233,11 @@ export function PrintQueueList({
 
     if (modalMode === 'start') {
       const { results } = await startJobsWithMaterialAction(
-        selections.map(s => ({ jobId: s.jobId, materialId: s.materialId }))
+        selections.map(s => ({
+          jobId: s.jobId,
+          materialId: s.materialId,
+          materials: s.materials,
+        }))
       )
       const extraResults = await Promise.all(
         pendingDirectIds.map(id => transitionJobStatusAction(id, 'in_production'))
@@ -243,9 +260,10 @@ export function PrintQueueList({
         setModalOpen(false)
         const warning = results.find(r => r.warning)?.warning
         if (warning) toast.warning(warning)
+        const totalMatCount = selections.reduce((sum, s) => sum + (s.materials?.length || 0), 0)
         toast.success(
           selections.length === 1
-            ? `Started ${selections[0].jobNumber} & deducted material`
+            ? `Started ${selections[0].jobNumber} & deducted ${totalMatCount > 1 ? `${totalMatCount} materials` : 'material'}`
             : `Started ${selections.length} jobs & deducted material`
         )
       }
@@ -259,7 +277,14 @@ export function PrintQueueList({
 
     const results = await Promise.all([
       ...selections.map(sel =>
-        transitionJobStatusAction(sel.jobId, 'completed', undefined, undefined, undefined, sel.materialId)
+        transitionJobStatusAction(
+          sel.jobId,
+          'completed',
+          undefined,
+          undefined,
+          undefined,
+          sel.materialId === 'none' ? 'none' : sel.materials
+        )
       ),
       ...pendingDirectIds.map(id => transitionJobStatusAction(id, 'completed')),
     ])

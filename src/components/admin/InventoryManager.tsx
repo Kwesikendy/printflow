@@ -244,7 +244,25 @@ export function InventoryManager({
     unit_cost: '',
     qty_rolls: ''
   })
-  const [stockForm, setStockForm] = useState({ qty: '5', cost: '', notes: '' })
+  const [stockForm, setStockForm] = useState<{
+    mode: 'qty' | 'dimensions'
+    qty: string
+    width: string
+    height: string
+    dimUnit: 'm' | 'ft'
+    pieceCount: string
+    cost: string
+    notes: string
+  }>({
+    mode: 'qty',
+    qty: '5',
+    width: '',
+    height: '',
+    dimUnit: 'm',
+    pieceCount: '1',
+    cost: '',
+    notes: ''
+  })
   const [adjustForm, setAdjustForm] = useState<{
     type: 'deduct_waste' | 'recount' | 'correction'
     mode: 'qty' | 'dimensions'
@@ -424,7 +442,16 @@ export function InventoryManager({
 
   const handleOpenStock = (m: Material) => {
     setSelectedMaterial(m)
-    setStockForm({ qty: m.unit === 'sheet' ? '10' : '5', cost: String(m.unit_cost || ''), notes: '' })
+    setStockForm({
+      mode: 'qty',
+      qty: m.unit === 'sheet' ? '10' : '5',
+      width: String(m.roll_width || ''),
+      height: String(m.roll_height ?? m.roll_length ?? ''),
+      dimUnit: 'm',
+      pieceCount: '1',
+      cost: String(m.unit_cost || ''),
+      notes: ''
+    })
     setIsStockOpen(true)
   }
 
@@ -433,24 +460,46 @@ export function InventoryManager({
     if (!selectedMaterial) return
     setIsSubmitting(true)
     try {
-      const qty = parseFloat(stockForm.qty)
       const cost = parseFloat(stockForm.cost)
-      const res = await addStockAction(selectedMaterial.id, qty, cost, stockForm.notes)
+      let qty = parseFloat(stockForm.qty)
+      let dimensions: { width: number; height: number; unit?: 'm' | 'ft'; count?: number } | undefined
+
+      if (stockForm.mode === 'dimensions') {
+        const w = parseFloat(stockForm.width)
+        const h = parseFloat(stockForm.height)
+        const count = Math.max(1, parseFloat(stockForm.pieceCount) || 1)
+        if (isNaN(w) || w <= 0 || isNaN(h) || h <= 0) {
+          toast.error('Please enter valid width and height values')
+          setIsSubmitting(false)
+          return
+        }
+        const factor = stockForm.dimUnit === 'ft' ? 0.3048 : 1
+        const addedArea = (w * factor) * (h * factor) * count
+        const unitArea =
+          (selectedMaterial.roll_width || 1) *
+          ((selectedMaterial.roll_height ?? selectedMaterial.roll_length) || 1)
+        qty = unitArea > 0 ? addedArea / unitArea : count
+        dimensions = { width: w, height: h, unit: stockForm.dimUnit, count }
+      }
+
+      const res = await addStockAction(selectedMaterial.id, qty, cost, stockForm.notes, dimensions)
       if (res.error) {
         toast.error(res.error)
       } else {
         const stampedAt = (res as any).updatedAt || new Date().toISOString()
+        const effectiveAdded = Number((res as any).addedQty ?? qty)
         const u = getUnitLabels(selectedMaterial.unit)
+        const qtyLabel = Number.isInteger(effectiveAdded) ? String(effectiveAdded) : effectiveAdded.toFixed(3)
         toast.success(
-          `Added ${qty} ${u.plural} to ${selectedMaterial.name} (${formatDateStamp(stampedAt)} • ${formatTimeStamp(stampedAt)})`
+          `Added ${qtyLabel} ${u.plural} to ${selectedMaterial.name} (${formatDateStamp(stampedAt)} • ${formatTimeStamp(stampedAt)})`
         )
         // Update local material state
         setMaterials(prev => prev.map(m => {
           if (m.id !== selectedMaterial.id) return m
           const currentQty = Number(m.qty_rolls) || 0
           const currentCost = Number(m.unit_cost) || 0
-          const newQty = currentQty + qty
-          const newCost = newQty > 0 ? ((currentQty * currentCost) + (qty * cost)) / newQty : cost
+          const newQty = currentQty + effectiveAdded
+          const newCost = newQty > 0 ? ((currentQty * currentCost) + (effectiveAdded * cost)) / newQty : cost
           return { ...m, qty_rolls: newQty, unit_cost: newCost, updated_at: stampedAt }
         }))
         if ((res as any).log) {
@@ -1811,9 +1860,21 @@ export function InventoryManager({
       {/* MODAL 2: RESTOCK / ADD STOCK                                */}
       {/* ============================================================ */}
       <Dialog open={isStockOpen} onOpenChange={setIsStockOpen}>
-        <DialogContent className="max-w-md">
+        <DialogContent className="max-w-md max-h-[90vh] overflow-y-auto">
           {(() => {
             const u = getUnitLabels(selectedMaterial?.unit)
+            const unitArea =
+              (selectedMaterial?.roll_width || 1) *
+              ((selectedMaterial?.roll_height ?? selectedMaterial?.roll_length) || 1)
+            const dimFactor = stockForm.dimUnit === 'ft' ? 0.3048 : 1
+            const wM = (parseFloat(stockForm.width) || 0) * dimFactor
+            const hM = (parseFloat(stockForm.height) || 0) * dimFactor
+            const pieceCount = Math.max(1, parseFloat(stockForm.pieceCount) || 1)
+            const addedAreaPreview = wM * hM * pieceCount
+            const equivalentAddedQty = unitArea > 0 ? addedAreaPreview / unitArea : 0
+            const effectivePreviewQty =
+              stockForm.mode === 'dimensions' ? equivalentAddedQty : (parseFloat(stockForm.qty) || 0)
+
             return (
               <>
                 <DialogHeader>
@@ -1838,42 +1899,163 @@ export function InventoryManager({
                     </div>
                   </div>
 
-                  <p className="rounded-lg border border-indigo-100 bg-indigo-50/70 px-3 py-2 text-xs leading-5 text-indigo-800">
-                    The date and time this stock is recorded will be saved automatically in Stock Movement History.
-                  </p>
-
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <Label className="text-xs font-bold text-slate-700">{u.addStockLabel}</Label>
-                      <input 
-                        required 
-                        type="number" 
-                        step="0.01" 
-                        value={stockForm.qty} 
-                        onChange={e => setStockForm({ ...stockForm, qty: e.target.value })} 
-                        placeholder={u.type === 'sheet' ? "10" : "5"} 
-                        className="w-full mt-1 px-3 py-2 border border-slate-200 rounded-xl text-xs focus:ring-2 focus:ring-indigo-500/20" 
-                      />
-                    </div>
-                    <div>
-                      <Label className="text-xs font-bold text-slate-700">Cost per {u.singular} (GHS)</Label>
-                      <input 
-                        required 
-                        type="number" 
-                        step="0.01" 
-                        value={stockForm.cost} 
-                        onChange={e => setStockForm({ ...stockForm, cost: e.target.value })} 
-                        placeholder="1350.00" 
-                        className="w-full mt-1 px-3 py-2 border border-slate-200 rounded-xl text-xs focus:ring-2 focus:ring-indigo-500/20" 
-                      />
-                    </div>
+                  {/* Mode Selector: By Count vs By Width & Height */}
+                  <div className="p-1 bg-slate-100 rounded-xl flex gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setStockForm({ ...stockForm, mode: 'qty' })}
+                      className={cn(
+                        'flex-1 py-1.5 text-xs font-bold rounded-lg transition-all',
+                        stockForm.mode === 'qty'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      )}
+                    >
+                      By {u.plural} Count
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStockForm({ ...stockForm, mode: 'dimensions' })}
+                      className={cn(
+                        'flex-1 py-1.5 text-xs font-bold rounded-lg transition-all',
+                        stockForm.mode === 'dimensions'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      )}
+                    >
+                      By Width &amp; Height
+                    </button>
                   </div>
+
+                  {stockForm.mode === 'dimensions' ? (
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between">
+                        <Label className="text-xs font-bold text-slate-700">Measurement Unit</Label>
+                        <div className="inline-flex p-0.5 bg-slate-100 rounded-lg border border-slate-200 text-[11px] font-bold">
+                          <button
+                            type="button"
+                            onClick={() => setStockForm({ ...stockForm, dimUnit: 'm' })}
+                            className={cn(
+                              'px-2.5 py-1 rounded-md transition-all',
+                              stockForm.dimUnit === 'm' ? 'bg-slate-900 text-white' : 'text-slate-600'
+                            )}
+                          >
+                            Meters (m)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setStockForm({ ...stockForm, dimUnit: 'ft' })}
+                            className={cn(
+                              'px-2.5 py-1 rounded-md transition-all',
+                              stockForm.dimUnit === 'ft' ? 'bg-slate-900 text-white' : 'text-slate-600'
+                            )}
+                          >
+                            Feet (ft)
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-2.5">
+                        <div>
+                          <Label className="text-xs font-bold text-slate-700">Width ({stockForm.dimUnit})</Label>
+                          <input
+                            required
+                            type="number"
+                            step="0.01"
+                            min="0.01"
+                            value={stockForm.width}
+                            onChange={e => setStockForm({ ...stockForm, width: e.target.value })}
+                            placeholder={stockForm.dimUnit === 'ft' ? '5' : String(selectedMaterial?.roll_width || 1.52)}
+                            className="w-full mt-1 px-2.5 py-2 border border-slate-200 rounded-xl text-xs font-mono focus:ring-2 focus:ring-sky-500/20"
+                          />
+                        </div>
+                        <div>
+                          <Label className="text-xs font-bold text-slate-700">Height ({stockForm.dimUnit})</Label>
+                          <input
+                            required
+                            type="number"
+                            step="0.01"
+                            min="0.01"
+                            value={stockForm.height}
+                            onChange={e => setStockForm({ ...stockForm, height: e.target.value })}
+                            placeholder={stockForm.dimUnit === 'ft' ? '100' : '25'}
+                            className="w-full mt-1 px-2.5 py-2 border border-slate-200 rounded-xl text-xs font-mono focus:ring-2 focus:ring-sky-500/20"
+                          />
+                        </div>
+                        <div>
+                          <Label className="text-xs font-bold text-slate-700">Pieces</Label>
+                          <input
+                            type="number"
+                            step="1"
+                            min="1"
+                            value={stockForm.pieceCount}
+                            onChange={e => setStockForm({ ...stockForm, pieceCount: e.target.value })}
+                            placeholder="1"
+                            className="w-full mt-1 px-2.5 py-2 border border-slate-200 rounded-xl text-xs font-mono focus:ring-2 focus:ring-sky-500/20"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="p-3 bg-sky-50/80 border border-sky-200 rounded-xl text-xs space-y-1">
+                        <div className="flex justify-between items-center text-sky-900 font-semibold">
+                          <span>Added Surface Area:</span>
+                          <span className="font-mono font-bold">{addedAreaPreview.toFixed(2)} m²</span>
+                        </div>
+                        <div className="flex justify-between items-center text-sky-800">
+                          <span>Auto-calculated addition:</span>
+                          <span className="font-mono font-bold text-sky-950">
+                            +{equivalentAddedQty.toFixed(3)} {u.plural}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div>
+                        <Label className="text-xs font-bold text-slate-700">Cost per {u.singular} (GHS)</Label>
+                        <input
+                          required
+                          type="number"
+                          step="0.01"
+                          value={stockForm.cost}
+                          onChange={e => setStockForm({ ...stockForm, cost: e.target.value })}
+                          placeholder="1350.00"
+                          className="w-full mt-1 px-3 py-2 border border-slate-200 rounded-xl text-xs focus:ring-2 focus:ring-sky-500/20"
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <Label className="text-xs font-bold text-slate-700">{u.addStockLabel}</Label>
+                        <input 
+                          required 
+                          type="number" 
+                          step="0.01" 
+                          value={stockForm.qty} 
+                          onChange={e => setStockForm({ ...stockForm, qty: e.target.value })} 
+                          placeholder={u.type === 'sheet' ? "10" : "5"} 
+                          className="w-full mt-1 px-3 py-2 border border-slate-200 rounded-xl text-xs focus:ring-2 focus:ring-sky-500/20" 
+                        />
+                      </div>
+                      <div>
+                        <Label className="text-xs font-bold text-slate-700">Cost per {u.singular} (GHS)</Label>
+                        <input 
+                          required 
+                          type="number" 
+                          step="0.01" 
+                          value={stockForm.cost} 
+                          onChange={e => setStockForm({ ...stockForm, cost: e.target.value })} 
+                          placeholder="1350.00" 
+                          className="w-full mt-1 px-3 py-2 border border-slate-200 rounded-xl text-xs focus:ring-2 focus:ring-sky-500/20" 
+                        />
+                      </div>
+                    </div>
+                  )}
 
                   {/* Total invoice purchase value */}
                   <div className="p-2.5 bg-emerald-50 border border-emerald-200/80 rounded-xl flex items-center justify-between text-xs">
                     <span className="text-emerald-800 font-medium">Batch Purchase Value:</span>
                     <strong className="text-emerald-900 font-bold">
-                      {formatCurrency((parseFloat(stockForm.qty) || 0) * (parseFloat(stockForm.cost) || 0))}
+                      {formatCurrency(effectivePreviewQty * (parseFloat(stockForm.cost) || 0))}
                     </strong>
                   </div>
 
@@ -1883,7 +2065,7 @@ export function InventoryManager({
                       value={stockForm.notes} 
                       onChange={e => setStockForm({ ...stockForm, notes: e.target.value })} 
                       placeholder="e.g. Supplier: Graphic Supplies Ltd, Invoice #4829" 
-                      className="w-full mt-1 px-3 py-2 border border-slate-200 rounded-xl text-xs focus:ring-2 focus:ring-indigo-500/20" 
+                      className="w-full mt-1 px-3 py-2 border border-slate-200 rounded-xl text-xs focus:ring-2 focus:ring-sky-500/20" 
                     />
                   </div>
 
