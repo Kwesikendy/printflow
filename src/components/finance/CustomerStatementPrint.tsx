@@ -43,7 +43,7 @@ export function CustomerStatementPrint({
             <ArrowLeft className="w-4 h-4 mr-1.5" />
             Close Window
           </Button>
-          <span>Official Customer Financial Statement for <strong>{customerName}</strong></span>
+          <span>Official Customer Financial Statement for <strong>{isConsolidated ? `${customerName} (Consolidated)` : customerName}</strong></span>
         </div>
         <Button onClick={handlePrint} variant="primary" className="shadow-md cursor-pointer">
           <Printer className="w-4 h-4 mr-2" />
@@ -101,7 +101,9 @@ export function CustomerStatementPrint({
       <div className="grid grid-cols-2 gap-6 p-5 bg-slate-50 border border-slate-200 rounded-xl mb-6 text-sm">
         <div>
           <p className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-1">Account Holder</p>
-          <p className="text-lg font-black text-slate-900 uppercase">{customerName}</p>
+          <p className="text-lg font-black text-slate-900 uppercase">
+            {isConsolidated ? `${customerName} (Consolidated)` : customerName}
+          </p>
           {customerPhone && (
             <p className="text-slate-600 mt-0.5">Phone: <strong>{customerPhone}</strong></p>
           )}

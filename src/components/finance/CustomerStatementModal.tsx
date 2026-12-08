@@ -174,7 +174,7 @@ export function CustomerStatementModal({
                 className="mb-3 inline-flex items-center gap-1.5 text-xs font-bold text-sky-700 hover:text-sky-900 cursor-pointer"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
-                Back to {parentBreadcrumb.name} Sub-Accounts
+                Back to {parentBreadcrumb.name} (Consolidated)
               </button>
             )}
 
@@ -186,7 +186,7 @@ export function CustomerStatementModal({
                 <div>
                   <div className="flex flex-wrap items-center gap-2.5">
                     <h1 className="text-2xl font-black text-slate-900 tracking-tight font-heading">
-                      {activeCustomerName}
+                      {isConsolidated ? `${activeCustomerName} (Consolidated)` : activeCustomerName}
                     </h1>
                     {hasOutstanding ? (
                       <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-50 text-amber-700 border border-amber-200">

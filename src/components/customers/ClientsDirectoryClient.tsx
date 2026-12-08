@@ -516,7 +516,7 @@ export function ClientsDirectoryClient({ initialData, userRole }: ClientsDirecto
                             <div>
                               <div className="flex items-center gap-2 flex-wrap">
                                 <span className="font-black text-slate-900 text-base group-hover/parent:text-sky-700 transition-colors">
-                                  {group.displayName}
+                                  {group.displayName} (Consolidated)
                                 </span>
                                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-slate-900 text-white">
                                   <Building2 className="w-3 h-3" />
@@ -603,7 +603,7 @@ export function ClientsDirectoryClient({ initialData, userRole }: ClientsDirecto
                               className="text-xs py-1.5 px-2.5 rounded-lg border-slate-200 bg-white hover:bg-slate-50 cursor-pointer"
                             >
                               <FileText className="w-3.5 h-3.5 mr-1 text-slate-600" />
-                              Full Statement
+                              Consolidated Statement
                             </Button>
                             <Link
                               href={`/print/customer-statement?customer=${encodeURIComponent(group.displayName)}&consolidated=1`}
