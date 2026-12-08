@@ -5,6 +5,14 @@ import { revalidatePath } from 'next/cache'
 import { type PaymentMethod } from '@/types/database'
 import { releaseJobGroupAction } from './jobs'
 import { invalidateCustomersDirectoryCache } from './customers'
+import {
+  buildDepositBatchId,
+  formatDepositPaymentNote,
+  groupPaymentsIntoDeposits,
+  parseDepositMetadata,
+  type CustomerDepositRecord,
+} from '@/lib/payment-deposits'
+import { parseAccountHierarchy } from '@/lib/customer-groups'
 
 export interface CustomerTransactionSummary {
   name: string
@@ -12,6 +20,19 @@ export interface CustomerTransactionSummary {
   source: string
   totalJobs: number
   totalInvoiced: number
+  totalPaid: number
+  balance: number
+  lastTransactionDate: string | null
+}
+
+export interface SubAccountBreakdown {
+  name: string
+  branchLabel: string | null
+  phone: string | null
+  jobsCount: number
+  invoicesCount: number
+  unpaidInvoicesCount: number
+  totalBilled: number
   totalPaid: number
   balance: number
   lastTransactionDate: string | null
@@ -25,10 +46,20 @@ export interface StatementLedgerItem {
   description: string
   debit: number
   credit: number
+  balanceBefore?: number
   runningBalance: number
   paymentMethod?: string
   recordedBy?: string
   status?: string
+  /** When a payment is a client deposit (especially across multiple invoices), lists the exact deductions made from it */
+  isDeposit?: boolean
+  depositBatchId?: string | null
+  allocations?: Array<{
+    paymentId: string
+    invoiceId: string | null
+    invoiceNumber: string
+    amount: number
+  }>
 }
 
 export interface CustomerStatementData {
@@ -38,6 +69,8 @@ export interface CustomerStatementData {
   isConsolidated?: boolean
   subAccountsCount?: number
   subAccountNames?: string[]
+  subAccounts?: SubAccountBreakdown[]
+  deposits?: CustomerDepositRecord[]
   summary: {
     totalBilled: number
     totalPaid: number
@@ -45,6 +78,7 @@ export interface CustomerStatementData {
     jobsCount: number
     invoicesCount: number
     paymentsCount: number
+    depositsCount?: number
     flaggedInvoicesCount?: number
     flaggedInvoicesTotal?: number
     overpaidInvoicesCount?: number
@@ -306,9 +340,8 @@ export async function getCustomerFinancialStatement(
 
   const isConsolidated = Boolean(options?.consolidated)
 
-  // 1. Fetch matching jobs, groups, and check for sub-accounts in parallel
-  // Query with %trimmedName% and filter exact matches via .trim() so trailing spaces never split an account
-  const [jobsRes, groupsRes, subAccountsRes] = await Promise.all([
+  // 1. Fetch ALL matching jobs and job_groups for this account family (no 200-row cap)
+  const [jobsRes, groupsRes] = await Promise.all([
     serviceSupabase
       .from('jobs')
       .select(`
@@ -318,18 +351,14 @@ export async function getCustomerFinancialStatement(
       `)
       .eq('tenant_id', tenantId)
       .ilike('customer_name', `%${trimmedName}%`)
-      .order('created_at', { ascending: false }),
+      .order('created_at', { ascending: false })
+      .limit(5000),
     serviceSupabase
       .from('job_groups')
       .select('*')
       .eq('tenant_id', tenantId)
-      .ilike('customer_name', `%${trimmedName}%`),
-    serviceSupabase
-      .from('jobs')
-      .select('customer_name')
-      .eq('tenant_id', tenantId)
       .ilike('customer_name', `%${trimmedName}%`)
-      .limit(200)
+      .limit(5000)
   ])
 
   if (jobsRes.error) {
@@ -337,42 +366,44 @@ export async function getCustomerFinancialStatement(
     return null
   }
 
-  // Detect distinct sub-accounts
+  const allFamilyJobs = (jobsRes.data as any[]) || []
+  const allFamilyGroups = (groupsRes.data as any[]) || []
+
+  // Detect distinct sub-accounts (e.g. COLLAGE(AFIA), COLLAGE(KPLC), etc.)
   const distinctSubNames = new Set<string>()
-  ;(subAccountsRes.data || []).forEach((j: any) => {
+  allFamilyJobs.forEach((j: any) => {
     const n = (j.customer_name || '').trim()
     if (n && n.toLowerCase() !== trimmedName.toLowerCase()) {
       distinctSubNames.add(n)
     }
   })
+  allFamilyGroups.forEach((g: any) => {
+    const n = (g.customer_name || '').trim()
+    if (n && n.toLowerCase() !== trimmedName.toLowerCase()) {
+      distinctSubNames.add(n)
+    }
+  })
 
-  const rawJobs = ((jobsRes.data as any[]) || []).filter((j: any) =>
-    isConsolidated || (j.customer_name || '').trim().toLowerCase() === trimmedName.toLowerCase()
-  )
-  const rawGroups = ((groupsRes.data as any[]) || []).filter((g: any) =>
-    isConsolidated || (g.customer_name || '').trim().toLowerCase() === trimmedName.toLowerCase()
-  )
-
-  const jobIds = rawJobs.map((j: any) => j.id)
-  const groupIds = Array.from(new Set([
-    ...rawJobs.map((j: any) => j.group_id).filter(Boolean),
-    ...rawGroups.map((g: any) => g.id)
+  // Fetch invoices & payments for the entire matching family so we can compute exact sub-account balances too
+  const familyJobIds = allFamilyJobs.map((j: any) => j.id)
+  const familyGroupIds = Array.from(new Set([
+    ...allFamilyJobs.map((j: any) => j.group_id).filter(Boolean),
+    ...allFamilyGroups.map((g: any) => g.id)
   ]))
 
-  // 2. Fetch Invoices in safe chunks in PARALLEL for ultra-fast performance
-  let invoices: any[] = []
-  const seenInvIds = new Set<string>()
+  let familyInvoices: any[] = []
+  const seenFamilyInvIds = new Set<string>()
 
-  if (jobIds.length > 0 || groupIds.length > 0) {
+  if (familyJobIds.length > 0 || familyGroupIds.length > 0) {
     const [jobInvsChunks, grpInvsChunks] = await Promise.all([
-      Promise.all(chunkArray(jobIds, 50).map(c =>
+      Promise.all(chunkArray(familyJobIds, 50).map(c =>
         serviceSupabase
           .from('invoices')
           .select('*')
           .eq('tenant_id', tenantId)
           .in('job_id', c)
       )),
-      Promise.all(chunkArray(groupIds, 50).map(c =>
+      Promise.all(chunkArray(familyGroupIds, 50).map(c =>
         serviceSupabase
           .from('invoices')
           .select('*')
@@ -383,32 +414,28 @@ export async function getCustomerFinancialStatement(
 
     jobInvsChunks.forEach((res: any) => {
       ;(res.data || []).forEach((inv: any) => {
-        if (!seenInvIds.has(inv.id)) {
-          seenInvIds.add(inv.id)
-          invoices.push(inv)
+        if (!seenFamilyInvIds.has(inv.id)) {
+          seenFamilyInvIds.add(inv.id)
+          familyInvoices.push(inv)
         }
       })
     })
-
     grpInvsChunks.forEach((res: any) => {
       ;(res.data || []).forEach((inv: any) => {
-        if (!seenInvIds.has(inv.id)) {
-          seenInvIds.add(inv.id)
-          invoices.push(inv)
+        if (!seenFamilyInvIds.has(inv.id)) {
+          seenFamilyInvIds.add(inv.id)
+          familyInvoices.push(inv)
         }
       })
     })
-
-    invoices.sort((a, b) => new Date(b.issued_at).getTime() - new Date(a.issued_at).getTime())
+    familyInvoices.sort((a, b) => new Date(b.issued_at).getTime() - new Date(a.issued_at).getTime())
   }
 
-  const invoiceIds = invoices.map(i => i.id)
-
-  // 3. Fetch Payments in safe chunks in PARALLEL
-  let payments: any[] = []
-  if (invoiceIds.length > 0) {
+  const familyInvoiceIds = familyInvoices.map(i => i.id)
+  let familyPayments: any[] = []
+  if (familyInvoiceIds.length > 0) {
     const payChunks = await Promise.all(
-      chunkArray(invoiceIds, 50).map(c =>
+      chunkArray(familyInvoiceIds, 50).map(c =>
         serviceSupabase
           .from('payments')
           .select(`
@@ -420,41 +447,188 @@ export async function getCustomerFinancialStatement(
           .order('recorded_at', { ascending: false })
       )
     )
-
     payChunks.forEach((res: any) => {
-      payments.push(...(res.data || []))
+      familyPayments.push(...(res.data || []))
     })
   }
 
-  // Calculate invoice paid totals
-  const invoicePaidMap = new Map<string, number>()
-  payments.forEach(p => {
-    invoicePaidMap.set(p.invoice_id, (invoicePaidMap.get(p.invoice_id) || 0) + Number(p.amount))
+  // Build payment totals per invoice across the family
+  const familyInvoicePaidMap = new Map<string, number>()
+  const familyInvoicePaymentsList = new Map<string, any[]>()
+  familyPayments.forEach(p => {
+    familyInvoicePaidMap.set(p.invoice_id, (familyInvoicePaidMap.get(p.invoice_id) || 0) + Number(p.amount))
+    if (!familyInvoicePaymentsList.has(p.invoice_id)) familyInvoicePaymentsList.set(p.invoice_id, [])
+    familyInvoicePaymentsList.get(p.invoice_id)!.push(p)
   })
+
+  // Compute exact per-branch sub-account breakdown whenever sub-accounts exist
+  let subAccounts: SubAccountBreakdown[] = []
+  if (distinctSubNames.size > 0) {
+    const invByJobId = new Map<string, any[]>()
+    const invByGroupId = new Map<string, any[]>()
+    familyInvoices.forEach(inv => {
+      if (inv.job_id) {
+        if (!invByJobId.has(inv.job_id)) invByJobId.set(inv.job_id, [])
+        invByJobId.get(inv.job_id)!.push(inv)
+      }
+      if (inv.group_id) {
+        if (!invByGroupId.has(inv.group_id)) invByGroupId.set(inv.group_id, [])
+        invByGroupId.get(inv.group_id)!.push(inv)
+      }
+    })
+
+    const branchMap = new Map<string, {
+      name: string
+      phone: string | null
+      jobIds: Set<string>
+      groupIds: Set<string>
+      lastDate: string | null
+    }>()
+
+    allFamilyJobs.forEach((j: any) => {
+      const n = (j.customer_name || '').trim()
+      if (!n) return
+      const key = n.toLowerCase()
+      if (!branchMap.has(key)) {
+        branchMap.set(key, { name: n, phone: j.customer_phone || null, jobIds: new Set(), groupIds: new Set(), lastDate: j.created_at || null })
+      }
+      const b = branchMap.get(key)!
+      b.jobIds.add(j.id)
+      if (j.group_id) b.groupIds.add(j.group_id)
+      if (!b.phone && j.customer_phone) b.phone = j.customer_phone
+      if (j.created_at && (!b.lastDate || new Date(j.created_at) > new Date(b.lastDate))) b.lastDate = j.created_at
+    })
+
+    allFamilyGroups.forEach((g: any) => {
+      const n = (g.customer_name || '').trim()
+      if (!n) return
+      const key = n.toLowerCase()
+      if (!branchMap.has(key)) {
+        branchMap.set(key, { name: n, phone: g.customer_phone || null, jobIds: new Set(), groupIds: new Set(), lastDate: g.created_at || null })
+      }
+      const b = branchMap.get(key)!
+      b.groupIds.add(g.id)
+      if (!b.phone && g.customer_phone) b.phone = g.customer_phone
+      if (g.created_at && (!b.lastDate || new Date(g.created_at) > new Date(b.lastDate))) b.lastDate = g.created_at
+    })
+
+    branchMap.forEach(b => {
+      const seenInv = new Set<string>()
+      let billed = 0
+      let paid = 0
+      let bal = 0
+      let unpaidCount = 0
+
+      const processInv = (inv: any) => {
+        if (inv.is_flagged || seenInv.has(inv.id)) return
+        seenInv.add(inv.id)
+        const invTot = Number(inv.total || 0)
+        const invPaid = familyInvoicePaidMap.get(inv.id) || 0
+        const invBal = Math.max(0, Math.round((invTot - invPaid) * 100) / 100)
+        billed += invTot
+        paid += invPaid
+        bal += invBal
+        if (invBal > 0.05) unpaidCount++
+      }
+
+      b.jobIds.forEach(id => (invByJobId.get(id) || []).forEach(processInv))
+      b.groupIds.forEach(id => (invByGroupId.get(id) || []).forEach(processInv))
+
+      const parsed = parseAccountHierarchy(b.name)
+      subAccounts.push({
+        name: b.name,
+        branchLabel: parsed.branchLabel,
+        phone: b.phone,
+        jobsCount: b.jobIds.size,
+        invoicesCount: seenInv.size,
+        unpaidInvoicesCount: unpaidCount,
+        totalBilled: Math.round(billed * 100) / 100,
+        totalPaid: Math.round(paid * 100) / 100,
+        balance: Math.round(bal * 100) / 100,
+        lastTransactionDate: b.lastDate,
+      })
+    })
+
+    subAccounts.sort((a, b) => {
+      if (Math.abs(a.balance - b.balance) > 0.01) return b.balance - a.balance
+      if (!a.branchLabel && b.branchLabel) return -1
+      if (a.branchLabel && !b.branchLabel) return 1
+      return b.totalBilled - a.totalBilled
+    })
+  }
+
+  // Filter down to exact account or consolidated family
+  const rawJobs = allFamilyJobs.filter((j: any) =>
+    isConsolidated || (j.customer_name || '').trim().toLowerCase() === trimmedName.toLowerCase()
+  )
+  const rawGroups = allFamilyGroups.filter((g: any) =>
+    isConsolidated || (g.customer_name || '').trim().toLowerCase() === trimmedName.toLowerCase()
+  )
+
+  const jobIdSet = new Set(rawJobs.map((j: any) => j.id))
+  const groupIdSet = new Set([
+    ...rawJobs.map((j: any) => j.group_id).filter(Boolean),
+    ...rawGroups.map((g: any) => g.id)
+  ])
+
+  const invoices = familyInvoices.filter(
+    inv => (inv.job_id && jobIdSet.has(inv.job_id)) || (inv.group_id && groupIdSet.has(inv.group_id))
+  )
+  const scopedInvoiceIds = new Set(invoices.map(i => i.id))
+  const payments = familyPayments.filter(p => p.invoice_id && scopedInvoiceIds.has(p.invoice_id))
 
   // Separate valid (billable) invoices from flagged (disputed/incorrect) invoices
   const validInvoices = invoices.filter((i: any) => !i.is_flagged)
   const flaggedInvoices = invoices.filter((i: any) => i.is_flagged)
   const flaggedInvoiceIds = new Set(flaggedInvoices.map((i: any) => i.id))
 
-  // Enrich valid invoices with amount paid, remaining balance, and accurate status
+  // Map invoice number by ID for deposit allocation descriptions
+  const invoiceNumberMap = new Map<string, string>()
+  validInvoices.forEach(inv => invoiceNumberMap.set(inv.id, inv.invoice_number))
+
+  // Enrich valid invoices with amount paid, remaining balance, status, and chronological deposits
   const enrichedValidInvoices = validInvoices.map(inv => {
-    const paid = Math.round((invoicePaidMap.get(inv.id) || 0) * 100) / 100
+    const paid = Math.round((familyInvoicePaidMap.get(inv.id) || 0) * 100) / 100
     const total = Number(inv.total)
     const balance = Math.max(0, Math.round((total - paid) * 100) / 100)
     const computedStatus = balance <= 0.009 ? 'paid' : paid > 0.009 ? 'partial' : 'unpaid'
+
+    // Build chronological deposit trail for this specific invoice
+    const rawInvPays = [...(familyInvoicePaymentsList.get(inv.id) || [])].sort(
+      (a, b) => new Date(a.recorded_at).getTime() - new Date(b.recorded_at).getTime()
+    )
+    let invRunningBal = total
+    const invoiceDeposits = rawInvPays.map((p: any, idx: number) => {
+      const amt = Math.round(Number(p.amount || 0) * 100) / 100
+      invRunningBal = Math.max(0, Math.round((invRunningBal - amt) * 100) / 100)
+      const meta = parseDepositMetadata(p.notes)
+      return {
+        id: p.id,
+        depositIndex: idx + 1,
+        amount: amt,
+        method: p.method,
+        reference: p.reference,
+        recorded_at: p.recorded_at,
+        recordedBy: p.profiles?.full_name || 'Accounts Staff',
+        parentDepositTotal: meta.totalDeposit,
+        cleanNotes: meta.cleanNotes,
+        balanceAfter: invRunningBal,
+      }
+    })
+
     return {
       ...inv,
       status: computedStatus,
       total,
       amount_paid: paid,
-      balance_due: balance
+      balance_due: balance,
+      payments: invoiceDeposits,
     }
   })
 
   // Enrich flagged invoices for transparency
   const enrichedFlaggedInvoices = flaggedInvoices.map(inv => {
-    const paid = Math.round((invoicePaidMap.get(inv.id) || 0) * 100) / 100
+    const paid = Math.round((familyInvoicePaidMap.get(inv.id) || 0) * 100) / 100
     const total = Number(inv.total)
     const balance = Math.max(0, Math.round((total - paid) * 100) / 100)
     return {
@@ -468,7 +642,10 @@ export async function getCustomerFinancialStatement(
   // Exclude payments tied directly to flagged invoices from client's regular statement ledger
   const validPayments = payments.filter(p => !p.invoice_id || !flaggedInvoiceIds.has(p.invoice_id))
 
-  // 5. Build Unified Chronological Ledger using ONLY valid (non-flagged) invoices and valid payments
+  // Group payments into logical client deposits (showing exact deposit paid BEFORE invoice deductions)
+  const groupedDeposits = groupPaymentsIntoDeposits(validPayments, invoiceNumberMap)
+
+  // 5. Build Unified Chronological Ledger using valid invoices and grouped client deposits
   const rawLedger: StatementLedgerItem[] = []
 
   enrichedValidInvoices.forEach(inv => {
@@ -485,35 +662,72 @@ export async function getCustomerFinancialStatement(
     })
   })
 
-  validPayments.forEach(p => {
-    const matchedInv = enrichedValidInvoices.find(i => i.id === p.invoice_id)
+  groupedDeposits.forEach(dep => {
+    const invRefs = dep.allocations.map(a => a.invoiceNumber)
+    const refSummary =
+      dep.reference ||
+      (invRefs.length === 1 ? invRefs[0] : `${invRefs.length} Invoices`)
+    const desc =
+      dep.allocations.length > 1
+        ? `Deposit received via ${dep.method.toUpperCase()} — deducted across ${dep.allocations.length} invoices${dep.cleanNotes ? ` (${dep.cleanNotes})` : ''}`
+        : `Deposit / Payment received via ${dep.method.toUpperCase()} on ${invRefs[0]}${dep.cleanNotes ? ` - ${dep.cleanNotes}` : ''}`
+
     rawLedger.push({
-      id: `pay-${p.id}`,
-      date: p.recorded_at,
+      id: dep.allocations.length === 1 ? `pay-${dep.allocations[0].paymentId}` : dep.id,
+      date: dep.date,
       type: 'payment',
-      reference: p.reference || matchedInv?.invoice_number || 'Payment',
-      description: `Payment received via ${(p.method || 'cash').toUpperCase()}${p.notes ? ` - ${p.notes}` : ''}`,
+      reference: refSummary,
+      description: desc,
       debit: 0,
-      credit: Number(p.amount),
+      credit: dep.totalDeposit,
       runningBalance: 0,
-      paymentMethod: p.method,
-      recordedBy: p.profiles?.full_name || 'Accounts Staff'
+      paymentMethod: dep.method,
+      recordedBy: dep.recordedBy,
+      isDeposit: true,
+      depositBatchId: dep.batchId,
+      allocations: dep.allocations.map(a => ({
+        paymentId: a.paymentId,
+        invoiceId: a.invoiceId,
+        invoiceNumber: a.invoiceNumber,
+        amount: a.amount,
+      })),
     })
   })
 
-  // Sort ascending chronologically to compute running balance correctly
+  // Sort ascending chronologically to compute exact running balance before & after every deposit
   rawLedger.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())
 
+  const depositBalanceMap = new Map<string, { before: number; after: number }>()
   let runningBalance = 0
   rawLedger.forEach(item => {
+    const before = Math.round(runningBalance * 100) / 100
     runningBalance += item.debit - item.credit
-    item.runningBalance = Math.round(runningBalance * 100) / 100
+    const after = Math.round(runningBalance * 100) / 100
+    item.balanceBefore = before
+    item.runningBalance = after
+    if (item.type === 'payment') {
+      depositBalanceMap.set(item.id, { before, after })
+    }
   })
+
+  // Attach balanceBefore & balanceAfter onto each deposit record (newest first for display)
+  const enrichedDeposits = groupedDeposits
+    .map(dep => {
+      const ledgerKey = dep.allocations.length === 1 ? `pay-${dep.allocations[0].paymentId}` : dep.id
+      const bal = depositBalanceMap.get(ledgerKey)
+      return {
+        ...dep,
+        balanceBefore: bal?.before,
+        balanceAfter: bal?.after,
+      }
+    })
+    .reverse()
 
   // Optional date filtering
   let filteredLedger = rawLedger
   let filteredInvoices = enrichedValidInvoices
   let filteredPayments = validPayments
+  let filteredDeposits = enrichedDeposits
   let filteredJobs = rawJobs
 
   if (options?.fromDate) {
@@ -521,6 +735,7 @@ export async function getCustomerFinancialStatement(
     filteredLedger = filteredLedger.filter(l => new Date(l.date).getTime() >= fromTime)
     filteredInvoices = filteredInvoices.filter(i => new Date(i.issued_at).getTime() >= fromTime)
     filteredPayments = filteredPayments.filter(p => new Date(p.recorded_at).getTime() >= fromTime)
+    filteredDeposits = filteredDeposits.filter(d => new Date(d.date).getTime() >= fromTime)
     filteredJobs = filteredJobs.filter((j: any) => new Date(j.created_at).getTime() >= fromTime)
   }
 
@@ -529,6 +744,7 @@ export async function getCustomerFinancialStatement(
     filteredLedger = filteredLedger.filter(l => new Date(l.date).getTime() <= toTime)
     filteredInvoices = filteredInvoices.filter(i => new Date(i.issued_at).getTime() <= toTime)
     filteredPayments = filteredPayments.filter(p => new Date(p.recorded_at).getTime() <= toTime)
+    filteredDeposits = filteredDeposits.filter(d => new Date(d.date).getTime() <= toTime)
     filteredJobs = filteredJobs.filter((j: any) => new Date(j.created_at).getTime() <= toTime)
   }
 
@@ -557,6 +773,8 @@ export async function getCustomerFinancialStatement(
     isConsolidated,
     subAccountsCount: distinctSubNames.size,
     subAccountNames: Array.from(distinctSubNames),
+    subAccounts,
+    deposits: filteredDeposits,
     summary: {
       totalBilled: Math.round(totalBilled * 100) / 100,
       totalPaid: Math.round(totalPaid * 100) / 100,
@@ -564,6 +782,7 @@ export async function getCustomerFinancialStatement(
       jobsCount: filteredJobs.length,
       invoicesCount: filteredInvoices.length,
       paymentsCount: filteredPayments.length,
+      depositsCount: filteredDeposits.length,
       flaggedInvoicesCount: enrichedFlaggedInvoices.length,
       flaggedInvoicesTotal: flaggedTotal,
       overpaidInvoicesCount: overpaidInvoices.length,
@@ -776,7 +995,9 @@ export async function settleCustomerBalanceAction({
   }
 
   // 5. Allocate payment across invoices FIFO
-  let remainingToAllocate = Math.min(amount, roundedTotalOutstanding)
+  const depositBatchId = buildDepositBatchId()
+  const totalDepositAmount = Math.round(Math.min(amount, roundedTotalOutstanding) * 100) / 100
+  let remainingToAllocate = totalDepositAmount
   let settledCount = 0
   let totalAllocated = 0
 
@@ -788,9 +1009,12 @@ export async function settleCustomerBalanceAction({
 
     if (roundedPayment <= 0.009) continue
 
-    const paymentNotes = notes
-      ? `${notes} (Bulk settlement)`
-      : `Customer ledger clearance for ${trimmedName}`
+    const paymentNotes = formatDepositPaymentNote({
+      totalDeposit: totalDepositAmount,
+      batchId: depositBatchId,
+      customerName: trimmedName,
+      userNotes: notes,
+    })
 
     // If this invoice had status = 'paid' in the DB despite having a balance_due > 0,
     // heal its status first so the RPC record_payment does not reject it.

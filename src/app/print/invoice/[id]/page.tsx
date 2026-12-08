@@ -2,7 +2,8 @@ import type { Metadata } from 'next'
 import { createClient } from '@/lib/supabase/server'
 import { notFound } from 'next/navigation'
 import { AutoPrint, PrintButton } from '@/components/print/AutoPrint'
-import { formatDate } from '@/lib/utils'
+import { formatDate, PAYMENT_METHOD_LABELS } from '@/lib/utils'
+import { parseDepositMetadata } from '@/lib/payment-deposits'
 import QRCode from 'react-qr-code'
 
 export async function generateMetadata(props: {
@@ -45,7 +46,15 @@ export default async function InvoicePrintPage(props: {
     .select(`
       *,
       tenants(name),
-      payments(amount),
+      payments(
+        id,
+        amount,
+        method,
+        reference,
+        notes,
+        recorded_at,
+        profiles(full_name)
+      ),
       job_groups(
         customer_name,
         customer_phone,
@@ -84,8 +93,31 @@ export default async function InvoicePrintPage(props: {
   // Sort jobs by created_at ascending
   jobsList.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime())
 
-  const totalPaid = (invoice.payments || []).reduce((sum: number, p: any) => sum + p.amount, 0)
-  const balance = invoice.total - totalPaid
+  // Sort deposits/payments chronologically (oldest first) so each deposit & running balance is traceable
+  const sortedPayments = [...(invoice.payments || [])].sort(
+    (a: any, b: any) => new Date(a.recorded_at || 0).getTime() - new Date(b.recorded_at || 0).getTime()
+  )
+  let runningInvBalance = Number(invoice.total || 0)
+  const depositTrail = sortedPayments.map((p: any, idx: number) => {
+    const amt = Math.round(Number(p.amount || 0) * 100) / 100
+    runningInvBalance = Math.max(0, Math.round((runningInvBalance - amt) * 100) / 100)
+    const meta = parseDepositMetadata(p.notes)
+    return {
+      id: p.id || `dep-${idx}`,
+      index: idx + 1,
+      amount: amt,
+      method: p.method || 'cash',
+      reference: p.reference || null,
+      recordedAt: p.recorded_at,
+      recordedBy: p.profiles?.full_name || 'Accounts Staff',
+      parentDepositTotal: meta.totalDeposit,
+      cleanNotes: meta.cleanNotes,
+      balanceAfter: runningInvBalance,
+    }
+  })
+
+  const totalPaid = depositTrail.reduce((sum: number, p) => sum + p.amount, 0)
+  const balance = Math.max(0, Math.round((Number(invoice.total || 0) - totalPaid) * 100) / 100)
 
   const siteUrl = process.env.NEXT_PUBLIC_SITE_URL || 'http://localhost:3000'
   const qrData = `${siteUrl}/track/invoice/${invoice.id}`
@@ -206,8 +238,63 @@ export default async function InvoicePrintPage(props: {
         </div>
       </div>
 
+      {/* Deposits & Installment Payment History shown BEFORE final deductions for accountability */}
+      {depositTrail.length > 0 && (
+        <div className="mb-6">
+          <div className="bg-slate-100 font-black text-black px-3 py-1 text-xs uppercase mb-2 border-l-4 border-black flex justify-between items-center">
+            <span>DEPOSITS &amp; PAYMENTS RECORDED ({depositTrail.length})</span>
+            <span>TOTAL DEPOSITED: GHS {totalPaid.toFixed(2)}</span>
+          </div>
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-y border-black bg-slate-50">
+                <th className="py-1.5 px-2 font-extrabold uppercase">Deposit</th>
+                <th className="py-1.5 px-2 font-extrabold uppercase">Date</th>
+                <th className="py-1.5 px-2 font-extrabold uppercase">Method &amp; Ref</th>
+                <th className="py-1.5 px-2 font-extrabold uppercase">Received By</th>
+                <th className="py-1.5 px-2 font-extrabold uppercase text-right">Deposit Applied</th>
+                <th className="py-1.5 px-2 font-extrabold uppercase text-right">Balance After</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-black/25 border-b border-black font-semibold">
+              {depositTrail.map((dep) => {
+                const methodLabel =
+                  PAYMENT_METHOD_LABELS[dep.method as keyof typeof PAYMENT_METHOD_LABELS] ||
+                  dep.method.toUpperCase()
+                return (
+                  <tr key={dep.id}>
+                    <td className="py-1.5 px-2 font-black whitespace-nowrap">
+                      Deposit #{dep.index}
+                    </td>
+                    <td className="py-1.5 px-2 whitespace-nowrap">
+                      {dep.recordedAt ? formatDate(dep.recordedAt) : '-'}
+                    </td>
+                    <td className="py-1.5 px-2">
+                      <span className="font-bold uppercase">{methodLabel}</span>
+                      {dep.reference && <span className="ml-1 font-mono">({dep.reference})</span>}
+                      {dep.parentDepositTotal && dep.parentDepositTotal > dep.amount + 0.01 && (
+                        <div className="text-[10px] font-bold">
+                          From Client Deposit of GHS {dep.parentDepositTotal.toFixed(2)}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-1.5 px-2">{dep.recordedBy}</td>
+                    <td className="py-1.5 px-2 text-right font-black whitespace-nowrap">
+                      GHS {dep.amount.toFixed(2)}
+                    </td>
+                    <td className="py-1.5 px-2 text-right font-bold whitespace-nowrap">
+                      GHS {dep.balanceAfter.toFixed(2)}
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
       <div className="flex flex-col items-end mb-6 text-sm">
-        <div className="w-72 space-y-1.5 text-right font-bold text-black">
+        <div className="w-80 space-y-1.5 text-right font-bold text-black">
           {Number(invoice.discount_amount || 0) > 0 && (
             <div className="flex justify-between">
               <span className="text-black font-bold">Subtotal</span>
@@ -227,7 +314,11 @@ export default async function InvoicePrintPage(props: {
             <span className="text-black font-bold">0.00</span>
           </div>
           <div className="flex justify-between font-black text-black pt-1">
-            <span>Amount Paid</span>
+            <span>
+              {depositTrail.length > 0
+                ? `Less Deposits / Payments (${depositTrail.length})`
+                : 'Deposits / Amount Paid'}
+            </span>
             <span>- GHS {Number(totalPaid).toFixed(2)}</span>
           </div>
         </div>

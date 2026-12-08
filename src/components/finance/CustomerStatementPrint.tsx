@@ -1,9 +1,9 @@
 'use client'
 
-import { formatCurrency, formatDateTime, formatDate, PAYMENT_METHOD_LABELS, SOURCE_LABELS } from '@/lib/utils'
+import { formatCurrency, formatDate, PAYMENT_METHOD_LABELS, SOURCE_LABELS } from '@/lib/utils'
 import Image from 'next/image'
 import { Button } from '@/components/ui/Button'
-import { Printer, CheckCircle, AlertCircle, ArrowLeft } from 'lucide-react'
+import { Printer, ArrowLeft } from 'lucide-react'
 import { AutoPrint } from '@/components/print/AutoPrint'
 import type { CustomerStatementData } from '@/app/actions/finance'
 
@@ -18,9 +18,9 @@ export function CustomerStatementPrint({
   tenantName,
   logoUrl,
   statement,
-  periodLabel = 'All Time'
+  periodLabel = 'All Time',
 }: CustomerStatementPrintProps) {
-  const { summary, ledger, invoices, payments, jobs, customerName, customerPhone, source } = statement
+  const { summary, ledger, invoices, deposits = [], subAccounts = [], customerName, customerPhone, source, isConsolidated } = statement
   const hasOutstanding = summary.balance > 0.05
 
   const handlePrint = () => {
@@ -73,7 +73,6 @@ export function CustomerStatementPrint({
               className="object-contain"
               style={{ maxHeight: '60px', width: 'auto' }}
               onError={(e) => {
-                // Fallback to text if image fails
                 const target = e.target as HTMLElement
                 target.style.display = 'none'
               }}
@@ -81,13 +80,15 @@ export function CustomerStatementPrint({
           )}
           <div>
             <h1 className="text-2xl font-black text-slate-900 tracking-tight uppercase">{tenantName}</h1>
-            <p className="text-xs text-slate-500 font-semibold uppercase tracking-wider">Financial & Accounts Department</p>
+            <p className="text-xs text-slate-500 font-semibold uppercase tracking-wider">Financial &amp; Accounts Department</p>
             <p className="text-xs text-slate-400">Accra, Ghana</p>
           </div>
         </div>
 
         <div className="text-right">
-          <h2 className="text-xl font-black text-slate-900 uppercase tracking-tight">Statement of Account</h2>
+          <h2 className="text-xl font-black text-slate-900 uppercase tracking-tight">
+            {isConsolidated ? 'Consolidated Statement of Account' : 'Statement of Account'}
+          </h2>
           <div className="text-xs text-slate-600 mt-1 space-y-0.5">
             <p><strong>Statement Date:</strong> {new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}</p>
             <p><strong>Period Covered:</strong> {periodLabel}</p>
@@ -113,7 +114,7 @@ export function CustomerStatementPrint({
           <div>
             <p className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-1">Account Summary</p>
             <p className="text-xs text-slate-600">Total Invoices: <strong>{summary.invoicesCount}</strong></p>
-            <p className="text-xs text-slate-600">Total Payments: <strong>{summary.paymentsCount}</strong></p>
+            <p className="text-xs text-slate-600">Total Deposits: <strong>{summary.depositsCount ?? deposits.length}</strong> ({summary.paymentsCount} allocations)</p>
             <p className="text-xs text-slate-600">Production Jobs: <strong>{summary.jobsCount}</strong></p>
           </div>
         </div>
@@ -126,7 +127,7 @@ export function CustomerStatementPrint({
           <p className="text-xl font-black text-slate-900 mt-1">{formatCurrency(summary.totalBilled)}</p>
         </div>
         <div className="border border-slate-200 p-4 rounded-xl text-center bg-white">
-          <p className="text-xs font-bold text-slate-500 uppercase tracking-wider">Total Received (Payments)</p>
+          <p className="text-xs font-bold text-slate-500 uppercase tracking-wider">Total Deposits Received</p>
           <p className="text-xl font-black text-emerald-600 mt-1">{formatCurrency(summary.totalPaid)}</p>
         </div>
         <div className={`p-4 rounded-xl text-center border-2 ${
@@ -153,38 +154,81 @@ export function CustomerStatementPrint({
         </div>
       )}
 
-      {/* Chronological Statement Ledger */}
+      {/* Sub-Accounts Summary (shown when printing a consolidated parent account like COLLAGE) */}
+      {isConsolidated && subAccounts.length > 0 && (
+        <div className="mb-8 break-inside-avoid">
+          <h3 className="text-sm font-bold uppercase tracking-wider border-b border-slate-300 pb-2 mb-3">
+            Sub-Accounts Breakdown ({subAccounts.length} Accounts)
+          </h3>
+          <table className="w-full text-xs text-left border-collapse">
+            <thead>
+              <tr className="border-y border-slate-300 bg-slate-100/70 text-slate-700 uppercase font-bold">
+                <th className="py-2 px-3">Account / Branch</th>
+                <th className="py-2 px-3 text-center">Orders</th>
+                <th className="py-2 px-3 text-right">Total Billed</th>
+                <th className="py-2 px-3 text-right">Total Paid</th>
+                <th className="py-2 px-3 text-right">Balance Due</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200">
+              {subAccounts.map((sub) => (
+                <tr key={sub.name}>
+                  <td className="py-1.5 px-3 font-bold text-slate-900">{sub.name}</td>
+                  <td className="py-1.5 px-3 text-center text-slate-600">{sub.jobsCount}</td>
+                  <td className="py-1.5 px-3 text-right text-slate-900">{formatCurrency(sub.totalBilled)}</td>
+                  <td className="py-1.5 px-3 text-right text-emerald-700">{formatCurrency(sub.totalPaid)}</td>
+                  <td className="py-1.5 px-3 text-right font-black text-amber-700">
+                    {sub.balance > 0.05 ? formatCurrency(sub.balance) : 'Settled'}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* Chronological Statement Ledger (Exact Deposit Shown Before Deductions) */}
       <div className="mb-8">
         <h3 className="text-sm font-bold uppercase tracking-wider border-b border-slate-300 pb-2 mb-3">
-          Chronological Statement of Account (Ledger)
+          Chronological Statement of Account (Deposits &amp; Deductions Ledger)
         </h3>
         <table className="w-full text-xs text-left border-collapse">
           <thead>
             <tr className="border-y border-slate-300 bg-slate-100/70 text-slate-700 uppercase font-bold">
               <th className="py-2 px-3">Date</th>
               <th className="py-2 px-3">Reference</th>
-              <th className="py-2 px-3">Description</th>
-              <th className="py-2 px-3 text-right">Debit (+)</th>
-              <th className="py-2 px-3 text-right">Credit (-)</th>
+              <th className="py-2 px-3">Description &amp; Deductions</th>
+              <th className="py-2 px-3 text-right">Billed (+)</th>
+              <th className="py-2 px-3 text-right">Deposit (-)</th>
               <th className="py-2 px-3 text-right">Balance</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-200">
             {ledger.map((row) => (
-              <tr key={row.id}>
-                <td className="py-2 px-3 text-slate-600 whitespace-nowrap">{formatDate(row.date)}</td>
-                <td className="py-2 px-3 font-bold text-slate-800">{row.reference}</td>
-                <td className="py-2 px-3 text-slate-600">
-                  <span>{row.description}</span>
-                  {row.recordedBy && <span className="text-slate-400"> (Cashier: {row.recordedBy})</span>}
+              <tr key={row.id} className={row.type === 'payment' ? 'bg-emerald-50/30' : ''}>
+                <td className="py-2 px-3 text-slate-600 whitespace-nowrap align-top">{formatDate(row.date)}</td>
+                <td className="py-2 px-3 font-bold text-slate-800 align-top whitespace-nowrap">{row.reference}</td>
+                <td className="py-2 px-3 text-slate-700 align-top">
+                  <div className="font-semibold">
+                    {row.type === 'payment' ? `DEPOSIT: ${row.description}` : row.description}
+                  </div>
+                  {row.type === 'payment' && row.allocations && row.allocations.length > 0 && (
+                    <div className="text-[10px] text-slate-600 mt-0.5">
+                      Deducted:{' '}
+                      {row.allocations
+                        .map((a) => `${a.invoiceNumber} (-${formatCurrency(a.amount)})`)
+                        .join(', ')}
+                    </div>
+                  )}
+                  {row.recordedBy && <span className="text-[10px] text-slate-400">Received by: {row.recordedBy}</span>}
                 </td>
-                <td className="py-2 px-3 text-right font-semibold text-slate-900">
+                <td className="py-2 px-3 text-right font-semibold text-slate-900 align-top whitespace-nowrap">
                   {row.debit > 0 ? formatCurrency(row.debit) : '-'}
                 </td>
-                <td className="py-2 px-3 text-right font-semibold text-emerald-700">
+                <td className="py-2 px-3 text-right font-black text-emerald-700 align-top whitespace-nowrap">
                   {row.credit > 0 ? formatCurrency(row.credit) : '-'}
                 </td>
-                <td className="py-2 px-3 text-right font-black whitespace-nowrap">
+                <td className="py-2 px-3 text-right font-black whitespace-nowrap align-top">
                   {formatCurrency(row.runningBalance)}
                 </td>
               </tr>
@@ -198,9 +242,8 @@ export function CustomerStatementPrint({
         </table>
       </div>
 
-      {/* Itemized Invoices & Payments (2-column layout or stacked) */}
+      {/* Itemized Invoices & Deposits Received */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8 break-inside-avoid">
-        {/* Invoices */}
         <div>
           <h4 className="text-xs font-bold uppercase tracking-wider border-b border-slate-300 pb-1.5 mb-2">
             Invoices Breakdown
@@ -234,30 +277,38 @@ export function CustomerStatementPrint({
           </table>
         </div>
 
-        {/* Payments */}
         <div>
           <h4 className="text-xs font-bold uppercase tracking-wider border-b border-slate-300 pb-1.5 mb-2">
-            Payments Received
+            Deposits Received (Before Deductions)
           </h4>
           <table className="w-full text-xs text-left">
             <thead>
               <tr className="border-b border-slate-200 text-slate-500 font-semibold">
                 <th className="py-1">Date</th>
-                <th className="py-1">Method</th>
-                <th className="py-1">Ref Code</th>
-                <th className="py-1 text-right">Amount</th>
+                <th className="py-1">Method &amp; Ref</th>
+                <th className="py-1">Applied To</th>
+                <th className="py-1 text-right">Deposit</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {payments.map((p) => (
-                <tr key={p.id}>
-                  <td className="py-1.5 text-slate-600">{formatDate(p.recorded_at)}</td>
-                  <td className="py-1.5 font-semibold text-slate-700 uppercase">{p.method}</td>
-                  <td className="py-1.5 text-slate-500 font-mono text-[10px]">{p.reference || '-'}</td>
-                  <td className="py-1.5 text-right font-bold text-emerald-700">{formatCurrency(p.amount)}</td>
+              {deposits.map((d) => (
+                <tr key={d.id}>
+                  <td className="py-1.5 text-slate-600 whitespace-nowrap">{formatDate(d.date)}</td>
+                  <td className="py-1.5 font-semibold text-slate-700 uppercase">
+                    {PAYMENT_METHOD_LABELS[d.method as keyof typeof PAYMENT_METHOD_LABELS] || d.method}
+                    {d.reference && <span className="block font-mono text-[10px] text-slate-500">{d.reference}</span>}
+                  </td>
+                  <td className="py-1.5 text-[10px] text-slate-500">
+                    {d.allocations.length === 1
+                      ? d.allocations[0].invoiceNumber
+                      : `${d.allocations.length} invoices`}
+                  </td>
+                  <td className="py-1.5 text-right font-black text-emerald-700 whitespace-nowrap">
+                    {formatCurrency(d.totalDeposit)}
+                  </td>
                 </tr>
               ))}
-              {payments.length === 0 && (
+              {deposits.length === 0 && (
                 <tr>
                   <td colSpan={4} className="py-3 text-center text-slate-400 italic">None</td>
                 </tr>
@@ -280,7 +331,7 @@ export function CustomerStatementPrint({
             <span className="font-bold text-slate-800">0598608209</span>
           </div>
           <div>
-            <span className="text-slate-400 block text-[10px] uppercase font-bold">Bank & Branch</span>
+            <span className="text-slate-400 block text-[10px] uppercase font-bold">Bank &amp; Branch</span>
             <span className="font-bold text-slate-800">FIDELITY BANK (KANESHIE)</span>
           </div>
           <div>
@@ -295,16 +346,15 @@ export function CustomerStatementPrint({
         <div>
           <p className="font-bold text-slate-800 uppercase mb-8">Prepared by (Finance / Accounts):</p>
           <div className="border-b border-slate-400 w-3/4 mb-1"></div>
-          <p className="text-slate-500">Authorized Signature & Date</p>
+          <p className="text-slate-500">Authorized Signature &amp; Date</p>
         </div>
         <div>
           <p className="font-bold text-slate-800 uppercase mb-8">Customer Acknowledgment:</p>
           <div className="border-b border-slate-400 w-3/4 mb-1"></div>
-          <p className="text-slate-500">Signature & Date</p>
+          <p className="text-slate-500">Signature &amp; Date</p>
         </div>
       </div>
 
-      {/* Print Footer */}
       <div className="mt-12 text-center text-[10px] text-slate-400 border-t border-slate-200 pt-4">
         This document is an official computer-generated Financial Statement of Account issued by {tenantName}.
       </div>
